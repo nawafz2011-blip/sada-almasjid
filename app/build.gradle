@@ -6,8 +6,19 @@ android {
         applicationId 'com.nawaf.sada'
         minSdk 24
         targetSdk 34
-        versionCode 2
-        versionName '2.0'
+        versionCode((System.getenv('GITHUB_RUN_NUMBER') ?: '1').toInteger())
+        versionName "1." + (System.getenv('GITHUB_RUN_NUMBER') ?: '0')
+    }
+    signingConfigs {
+        fixed {
+            storeFile file('sada.jks')
+            storePassword '42WPSZYcxoQwuqeaJPv3ZYJS'
+            keyAlias 'sada'
+            keyPassword '42WPSZYcxoQwuqeaJPv3ZYJS'
+        }
+    }
+    buildTypes {
+        debug { signingConfig signingConfigs.fixed }
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17

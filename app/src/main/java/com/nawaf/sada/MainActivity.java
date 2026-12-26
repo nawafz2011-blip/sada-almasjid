@@ -57,6 +57,7 @@ public class MainActivity extends Activity {
     Switch anti;
     final Handler ui = new Handler(Looper.getMainLooper());
     String deviceName = "";
+    Button upd;
 
     @Override
     protected void onCreate(Bundle b) {
@@ -69,6 +70,40 @@ public class MainActivity extends Activity {
         setContentView(buildUi());
         for (int i = 0; i < CTL.length; i++) apply(i);
         dsp.antiFeedback = anti.isChecked();
+        checkUpdate();
+    }
+
+    void checkUpdate() {
+        new Thread(() -> {
+            try {
+                java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(
+                        "https://api.github.com/repos/nawafz2011-blip/sada-almasjid/releases/latest").openConnection();
+                c.setConnectTimeout(8000);
+                c.setReadTimeout(8000);
+                c.setRequestProperty("Accept", "application/vnd.github+json");
+                java.io.InputStream is = c.getInputStream();
+                java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+                byte[] buf = new byte[4096];
+                int r;
+                while ((r = is.read(buf)) > 0) bo.write(buf, 0, r);
+                is.close();
+                org.json.JSONObject j = new org.json.JSONObject(bo.toString("UTF-8"));
+                int latest = Integer.parseInt(j.getString("tag_name").replaceAll("\\D", ""));
+                String url = j.getJSONArray("assets").getJSONObject(0).getString("browser_download_url");
+                long mine = getPackageManager().getPackageInfo(getPackageName(), 0).versionCode;
+                if (latest > mine) {
+                    ui.post(() -> {
+                        upd.setText("⬇ فيه تحديث جديد، اضغط للتحديث");
+                        upd.setVisibility(View.VISIBLE);
+                        upd.setOnClickListener(v -> {
+                            try {
+                                startActivity(new android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url)));
+                            } catch (Exception ignored) {}
+                        });
+                    });
+                }
+            } catch (Exception ignored) {}
+        }).start();
     }
 
     int dp(int v) { return (int) (v * getResources().getDisplayMetrics().density + 0.5f); }
@@ -98,6 +133,17 @@ public class MainActivity extends Activity {
         root.addView(title);
         TextView sub = text("تكلّم في المايك، ويطلع صوتك بصدى على السماعة.", 15, MUTE);
         root.addView(sub);
+
+        upd = new Button(this);
+        upd.setAllCaps(false);
+        upd.setTextColor(BG);
+        upd.setTextSize(17);
+        upd.setTypeface(Typeface.DEFAULT_BOLD);
+        upd.setBackground(round(GOLD, 14, 0));
+        upd.setVisibility(View.GONE);
+        LinearLayout.LayoutParams ulp = new LinearLayout.LayoutParams(-1, dp(52));
+        ulp.setMargins(0, dp(14), 0, 0);
+        root.addView(upd, ulp);
 
         LinearLayout stage = new LinearLayout(this);
         stage.setOrientation(LinearLayout.VERTICAL);
