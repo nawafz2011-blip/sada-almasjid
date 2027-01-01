@@ -46,7 +46,6 @@ public class MainActivity extends Activity {
             {60, 85, 30, 300}, {45, 55, 18, 220}, {25, 25, 8, 150}};
 
     Dsp dsp;
-    Thread worker;
     volatile boolean running;
     SharedPreferences prefs;
     Button go;
@@ -54,7 +53,7 @@ public class MainActivity extends Activity {
     ProgressBar meter;
     final SeekBar[] bars = new SeekBar[CTL.length];
     final TextView[] vals = new TextView[CTL.length];
-    Switch anti;
+    Switch anti, cam;
     final Handler ui = new Handler(Looper.getMainLooper());
     String deviceName = "";
     Button upd;
@@ -66,7 +65,7 @@ public class MainActivity extends Activity {
         getWindow().setStatusBarColor(BG);
         setVolumeControlStream(AudioManager.STREAM_MUSIC);
         prefs = getSharedPreferences("sada", MODE_PRIVATE);
-        dsp = new Dsp(FS);
+        dsp = Engine.dsp();
         setContentView(buildUi());
         for (int i = 0; i < CTL.length; i++) apply(i);
         dsp.antiFeedback = anti.isChecked();
@@ -194,6 +193,21 @@ public class MainActivity extends Activity {
         anti.setPadding(0, dp(8), 0, dp(8));
         root.addView(anti, new LinearLayout.LayoutParams(-1, dp(56)));
 
+        cam = new Switch(this);
+        cam.setText("وضع الكاميرا (يكمل وأنت تصوّر)");
+        cam.setTextColor(INK);
+        cam.setTextSize(18);
+        cam.setTypeface(Typeface.DEFAULT_BOLD);
+        cam.setChecked(prefs.getBoolean("cam", false));
+        cam.setThumbTintList(android.content.res.ColorStateList.valueOf(GOLD));
+        cam.setOnCheckedChangeListener((c, on) -> {
+            prefs.edit().putBoolean("cam", on).apply();
+            if (running) { stopAudio(); startAudio(); }
+        });
+        cam.setPadding(0, dp(8), 0, dp(8));
+        root.addView(cam, new LinearLayout.LayoutParams(-1, dp(56)));
+        root.addView(text("شغّله إذا تبي الصدى يكمل وأنت تصوّر فيديو بالكاميرا. التأخير يزيد شوي.", 13, MUTE));
+
         LinearLayout pr = new LinearLayout(this);
         pr.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams prlp = new LinearLayout.LayoutParams(-1, -2);
@@ -286,116 +300,69 @@ public class MainActivity extends Activity {
     }
 
     void startAudio() {
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 1);
+        java.util.ArrayList<String> need = new java.util.ArrayList<>();
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
+            need.add(Manifest.permission.RECORD_AUDIO);
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED
+                && !prefs.getBoolean("askedNotif", false)) {
+            need.add("android.permission.POST_NOTIFICATIONS");
+            prefs.edit().putBoolean("askedNotif", true).apply();
+        }
+        if (!need.isEmpty()) {
+            requestPermissions(need.toArray(new String[0]), 1);
             return;
         }
-        running = true;
-        go.setText("إيقاف");
-        ((GradientDrawable) go.getBackground()).setColor(RED);
-        go.setTextColor(Color.WHITE);
-        worker = new Thread(this::audioLoop, "sada-audio");
-        worker.setPriority(Thread.MAX_PRIORITY);
-        worker.start();
-        ui.post(meterTick);
+        Engine.cameraMode = cam.isChecked();
+        android.content.Intent it = new android.content.Intent(this, AudioService.class);
+        if (Build.VERSION.SDK_INT >= 26) startForegroundService(it); else startService(it);
+        showRunning(true);
     }
 
     void stopAudio() {
-        running = false;
-        if (worker != null) {
-            try { worker.join(800); } catch (InterruptedException ignored) {}
-            worker = null;
-        }
-        go.setText("ابدأ");
-        ((GradientDrawable) go.getBackground()).setColor(GOLD);
-        go.setTextColor(BG);
-        meter.setProgress(0);
+        stopService(new android.content.Intent(this, AudioService.class));
+        Engine.stop();
+        showRunning(false);
         status.setText("متوقف.");
+    }
+
+    void showRunning(boolean on) {
+        running = on;
+        go.setText(on ? "إيقاف" : "ابدأ");
+        ((GradientDrawable) go.getBackground()).setColor(on ? RED : GOLD);
+        go.setTextColor(on ? Color.WHITE : BG);
+        if (on) { ui.removeCallbacks(meterTick); ui.post(meterTick); } else meter.setProgress(0);
     }
 
     final Runnable meterTick = new Runnable() {
         public void run() {
             if (!running) return;
+            if (!Engine.running && Engine.error != null) {
+                String e = Engine.error;
+                stopAudio();
+                status.setText(e);
+                return;
+            }
             meter.setProgress((int) Math.min(100, dsp.level * 110));
-            status.setText(dsp.ducking ? "⚠ فيه صفير، خفّضت الصوت تلقائيًا" : "شغّال: " + deviceName);
+            status.setText(dsp.ducking ? "⚠ فيه صفير، خفّضت الصوت تلقائيًا" : "شغّال: " + Engine.deviceName);
             ui.postDelayed(this, 60);
         }
     };
 
-    AudioDeviceInfo pickUsbMic(AudioManager am) {
-        for (AudioDeviceInfo d : am.getDevices(AudioManager.GET_DEVICES_INPUTS)) {
-            int t = d.getType();
-            if (t == AudioDeviceInfo.TYPE_USB_DEVICE || t == AudioDeviceInfo.TYPE_USB_HEADSET) return d;
-        }
-        return null;
+    @Override
+    protected void onResume() {
+        super.onResume();
+        showRunning(Engine.running);
     }
 
-    void audioLoop() {
-        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO);
-        AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
-        int src = Build.VERSION.SDK_INT >= 29 ? MediaRecorder.AudioSource.VOICE_PERFORMANCE : MediaRecorder.AudioSource.MIC;
-        int minIn = AudioRecord.getMinBufferSize(FS, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
-        int minOut = AudioTrack.getMinBufferSize(FS, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
-        AudioRecord rec = null;
-        AudioTrack trk = null;
-        try {
-            try {
-                rec = new AudioRecord(src, FS, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, Math.max(minIn, 4096));
-                if (rec.getState() != AudioRecord.STATE_INITIALIZED) throw new IllegalStateException();
-            } catch (Exception e) {
-                if (rec != null) rec.release();
-                rec = new AudioRecord(MediaRecorder.AudioSource.MIC, FS, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, Math.max(minIn, 4096));
-            }
-            AudioDeviceInfo usb = pickUsbMic(am);
-            if (usb != null) {
-                rec.setPreferredDevice(usb);
-                deviceName = "مايك USB (" + usb.getProductName() + ")";
-            } else {
-                deviceName = "مايك الجوال";
-            }
-
-            AudioFormat fmt = new AudioFormat.Builder().setSampleRate(FS)
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build();
-            android.media.AudioAttributes attr = new android.media.AudioAttributes.Builder()
-                    .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
-                    .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MUSIC).build();
-            AudioTrack.Builder tb = new AudioTrack.Builder().setAudioAttributes(attr).setAudioFormat(fmt)
-                    .setBufferSizeInBytes(minOut).setTransferMode(AudioTrack.MODE_STREAM);
-            if (Build.VERSION.SDK_INT >= 26) tb.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY);
-            trk = tb.build();
-
-            final int N = 192; // 4ms
-            short[] in = new short[N];
-            float[] f = new float[N];
-            rec.startRecording();
-            trk.play();
-            while (running) {
-                int n = rec.read(in, 0, N);
-                if (n <= 0) continue;
-                for (int i = 0; i < n; i++) f[i] = in[i] / 32768f;
-                dsp.process(f, n);
-                for (int i = 0; i < n; i++) in[i] = (short) (f[i] * 32767f);
-                trk.write(in, 0, n);
-            }
-        } catch (Exception e) {
-            final String msg = "ما قدرت أشغّل الصوت: " + e.getClass().getSimpleName();
-            running = false;
-            ui.post(() -> { stopAudio(); status.setText(msg); });
-        } finally {
-            if (rec != null) { try { rec.stop(); } catch (Exception ignored) {} rec.release(); }
-            if (trk != null) { try { trk.stop(); } catch (Exception ignored) {} trk.release(); }
-        }
+    @Override
+    protected void onPause() {
+        ui.removeCallbacks(meterTick);
+        super.onPause();
     }
 
     @Override
     public void onRequestPermissionsResult(int code, String[] p, int[] res) {
-        if (res.length > 0 && res[0] == PackageManager.PERMISSION_GRANTED) startAudio();
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) startAudio();
         else status.setText("لازم تسمح للتطبيق يستخدم المايك.");
-    }
-
-    @Override
-    protected void onDestroy() {
-        running = false;
-        super.onDestroy();
     }
 }
