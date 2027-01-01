@@ -69,10 +69,12 @@ public class MainActivity extends Activity {
         setContentView(buildUi());
         for (int i = 0; i < CTL.length; i++) apply(i);
         dsp.antiFeedback = anti.isChecked();
-        checkUpdate();
     }
 
+    volatile boolean updating;
+
     void checkUpdate() {
+        if (updating) return;
         new Thread(() -> {
             try {
                 java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(
@@ -90,17 +92,7 @@ public class MainActivity extends Activity {
                 int latest = Integer.parseInt(j.getString("tag_name").replaceAll("\\D", ""));
                 String url = j.getJSONArray("assets").getJSONObject(0).getString("browser_download_url");
                 long mine = getPackageManager().getPackageInfo(getPackageName(), 0).versionCode;
-                if (latest > mine) {
-                    ui.post(() -> {
-                        upd.setText("⬇ فيه تحديث جديد، اضغط للتحديث");
-                        upd.setVisibility(View.VISIBLE);
-                        upd.setOnClickListener(v -> {
-                            try {
-                                startActivity(new android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url)));
-                            } catch (Exception ignored) {}
-                        });
-                    });
-                }
+                if (latest > mine) ui.post(() -> autoUpdate(url));
             } catch (Exception ignored) {}
         }).start();
     }
@@ -299,6 +291,93 @@ public class MainActivity extends Activity {
         e.apply();
     }
 
+    void showUpd(String t, View.OnClickListener l) {
+        upd.setText(t);
+        upd.setVisibility(View.VISIBLE);
+        upd.setOnClickListener(l);
+    }
+
+    void autoUpdate(String url) {
+        if (updating) return;
+        if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
+            showUpd("⬇ فيه تحديث — اضغط واسمح للتطبيق يحدّث نفسه (مرة وحدة)", v -> {
+                try {
+                    startActivity(new android.content.Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                            android.net.Uri.parse("package:" + getPackageName())));
+                } catch (Exception ignored) {}
+            });
+            return;
+        }
+        updating = true;
+        showUpd("⬇ جاري تنزيل التحديث…", null);
+        new Thread(() -> {
+            try {
+                android.content.pm.PackageInstaller pi = getPackageManager().getPackageInstaller();
+                android.content.pm.PackageInstaller.SessionParams p = new android.content.pm.PackageInstaller.SessionParams(
+                        android.content.pm.PackageInstaller.SessionParams.MODE_FULL_INSTALL);
+                if (Build.VERSION.SDK_INT >= 31)
+                    p.setRequireUserAction(android.content.pm.PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED);
+                int id = pi.createSession(p);
+                android.content.pm.PackageInstaller.Session ses = pi.openSession(id);
+                java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+                c.setInstanceFollowRedirects(true);
+                c.setConnectTimeout(15000);
+                c.setReadTimeout(30000);
+                int total = c.getContentLength();
+                java.io.InputStream in = c.getInputStream();
+                java.io.OutputStream out = ses.openWrite("app.apk", 0, total > 0 ? total : -1);
+                byte[] buf = new byte[65536];
+                int r, got = 0, lastPct = -1;
+                while ((r = in.read(buf)) > 0) {
+                    out.write(buf, 0, r);
+                    got += r;
+                    if (total > 0) {
+                        int pct = got * 100 / total;
+                        if (pct != lastPct) { lastPct = pct; final int pp = pct; ui.post(() -> upd.setText("⬇ جاري تنزيل التحديث… " + pp + "%")); }
+                    }
+                }
+                ses.fsync(out);
+                out.close();
+                in.close();
+                android.content.Intent cb = new android.content.Intent(this, MainActivity.class).setAction("SADA_INSTALL");
+                int fl = PendingIntentFlags();
+                android.app.PendingIntent pend = android.app.PendingIntent.getActivity(this, 7, cb, fl);
+                ses.commit(pend.getIntentSender());
+                ses.close();
+                ui.post(() -> upd.setText("⬇ جاري تثبيت التحديث…"));
+            } catch (Exception e) {
+                updating = false;
+                final String m = e.getClass().getSimpleName();
+                ui.post(() -> showUpd("⚠ ما قدر يحدّث (" + m + ") — اضغط للمحاولة", v -> checkUpdate()));
+            }
+        }).start();
+    }
+
+    int PendingIntentFlags() {
+        int f = android.app.PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= 31) f |= android.app.PendingIntent.FLAG_MUTABLE;
+        return f;
+    }
+
+    @Override
+    protected void onNewIntent(android.content.Intent intent) {
+        super.onNewIntent(intent);
+        if (!"SADA_INSTALL".equals(intent.getAction())) return;
+        int st = intent.getIntExtra(android.content.pm.PackageInstaller.EXTRA_STATUS, -999);
+        if (st == android.content.pm.PackageInstaller.STATUS_PENDING_USER_ACTION) {
+            android.content.Intent confirm = intent.getParcelableExtra(android.content.Intent.EXTRA_INTENT);
+            if (confirm != null) {
+                confirm.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+                try { startActivity(confirm); } catch (Exception ignored) {}
+            }
+            showUpd("⬇ اضغط «تحديث» في النافذة اللي طلعت", null);
+        } else if (st != android.content.pm.PackageInstaller.STATUS_SUCCESS) {
+            updating = false;
+            String m = intent.getStringExtra(android.content.pm.PackageInstaller.EXTRA_STATUS_MESSAGE);
+            showUpd("⚠ ما تم التحديث" + (m != null ? " (" + m + ")" : "") + " — اضغط للمحاولة", v -> checkUpdate());
+        }
+    }
+
     void startAudio() {
         java.util.ArrayList<String> need = new java.util.ArrayList<>();
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
@@ -352,6 +431,7 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         showRunning(Engine.running);
+        checkUpdate();
     }
 
     @Override
